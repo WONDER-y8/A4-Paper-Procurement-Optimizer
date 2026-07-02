@@ -1,0 +1,368 @@
+# -*- coding: utf-8 -*-
+
+"""
+========================================
+A4复印纸采购决策系统（第三阶段PK赛版）
+========================================
+"""
+
+import pandas as pd
+
+# ====================
+# 配置参数
+# ====================
+INITIAL_BUDGET = 20000.0
+INITIAL_STORAGE = 40
+MAX_STORAGE = 150
+
+# 每月消耗量（箱）
+MONTHLY_USAGE = {
+    1: 10, 2: 10,
+    3: 20, 4: 20,
+    5: 20, 6: 20,
+    7: 10, 8: 10,
+    9: 20, 10: 20,
+    11: 20, 12: 20
+}
+
+# 为连续计算，把1-4月映射成13-16
+def convert_month_index(month):
+    if month >= 5:
+        return month
+    return month + 12
+
+# ====================
+# 全局状态
+# ====================
+budget = INITIAL_BUDGET
+inventory = INITIAL_STORAGE
+current_index = 5  # 当前已扣减到哪个月份
+debug_mode = False
+april_deducted = False  # ✅ 新增：标记是否已扣减4月库存
+# 品牌历史价格记录
+brand_price_history = {}
+
+# ====================
+# 读取统计数据库
+# ====================
+try:
+    product_df = pd.read_csv("product_stats.csv", encoding="utf-8-sig")
+    brand_df = pd.read_csv("brand_stats.csv", encoding="utf-8-sig")
+    DATA_LOADED = True
+except:
+    product_df = None
+    brand_df = None
+    DATA_LOADED = False
+
+# ====================
+# 工具函数
+# ====================
+def fmt(num):
+    if abs(num - round(num)) < 0.001:
+        return str(int(round(num)))
+    return str(round(num, 2))
+
+def reset_system():
+    """重置系统"""
+    global budget, inventory, current_index
+
+    budget = INITIAL_BUDGET
+    inventory = INITIAL_STORAGE
+    current_index = 5
+
+    # 扣减5月消耗
+    inventory -= MONTHLY_USAGE[5]
+
+    # 输出5.1状态
+    print(f"5.1,{inventory},{fmt(budget)}")
+
+# ====================
+# 商品模糊匹配
+# ====================
+def find_match(input_name):
+    keywords = input_name.split()
+
+    # 商品级匹配
+    if product_df is not None:
+        product_df["score"] = product_df["clean_name"].apply(
+            lambda x: sum(1 for k in keywords if k in str(x))
+        )
+        best = product_df.sort_values("score", ascending=False).iloc[0]
+        if best["score"] > 0:
+            return {
+                "name": best["clean_name"],
+                "avg_price": best["avg_price"],
+                "q25": best["q25"],
+                "q75": best["q75"],
+                "is_default": False
+            }
+
+    # 品牌级 fallback
+    if brand_df is not None and len(keywords) > 0:
+        brand = keywords[0]
+        match = brand_df[
+            brand_df["brand"].astype(str).str.contains(brand, na=False)
+        ]
+        if len(match) > 0:
+            row = match.iloc[0]
+            return {
+                "name": row["brand"],
+                "avg_price": row["avg_price"],
+                "q25": row["q25"],
+                "q75": row["q75"],
+                "is_default": False
+            }
+
+    # 默认值
+    return {
+        "name": "DEFAULT",
+        "avg_price": 88,
+        "q25": 80,
+        "q75": 96,
+        "is_default": True
+    }
+
+# ====================
+# 库存扣减
+# ====================
+def deduct_inventory_until(target_month):
+    global inventory, current_index
+    target_index = convert_month_index(target_month)
+
+    while current_index < target_index:
+        next_month = current_index + 1
+        real_month = next_month if next_month <= 12 else next_month - 12
+
+        global april_deducted
+        if real_month == 4:
+            april_deducted = True  # ✅ 标记4月已扣
+        inventory -= MONTHLY_USAGE.get(real_month, 20)
+
+        inventory = max(inventory, 0)
+        current_index += 1
+
+# ====================
+# 需求计算
+# ====================
+def calc_remaining_demand(month):
+    current = convert_month_index(month)
+    demand = 0
+    for idx in range(current + 1, 17):  # 到次年4月
+        real_month = idx if idx <= 12 else idx - 12
+        demand += MONTHLY_USAGE.get(real_month, 0)
+    # 4月30必须保留20箱
+    demand += 20
+    return demand
+
+def calc_next_n_month_demand(month, n=3):
+    current = convert_month_index(month)
+    demand = 0
+    for i in range(1, n + 1):
+        idx = current + i
+        if idx > 16:
+            break
+        real_month = idx if idx <= 12 else idx - 12
+        demand += MONTHLY_USAGE.get(real_month, 0)
+    return demand
+
+def is_sale_period(month, day):
+    # 618
+    if month == 6 and 10 <= day <= 25:
+        return True
+
+    # 双11
+    if month == 11 and 1 <= day <= 20:
+        return True
+
+    # 双12
+    if month == 12 and 1 <= day <= 20:
+        return True
+
+    return False
+
+# ====================
+# 决策函数
+# ====================
+def decide(month, day_str, price, brand):
+    global inventory, budget, april_deducted
+
+    # 更新库存到当前月
+    if not (month == 5 and current_index == 5):
+        deduct_inventory_until(month)
+
+    match = find_match(brand)
+
+    # 记录历史价格
+    brand_price_history.setdefault(brand, []).append(price)
+    history = brand_price_history[brand]
+    historical_low = False
+
+    if len(history) >= 3:
+        if price <= min(history):
+            historical_low = True
+
+    unknown_brand = match["is_default"]
+    sale_bonus = is_sale_period(month, int(day_str))
+
+    avg_price = match["avg_price"]
+    low_price = min(match["q25"]*0.9, match["avg_price"] * 0.8)
+    high_price = match["q75"]
+
+    # =========================
+    # PK赛终局阶段清仓策略
+    # =========================
+    is_final_phase = convert_month_index(month) >= 13  # 最后囤货
+    if is_final_phase:
+        affordable = int(budget // price)
+        target_buy = min(affordable, MAX_STORAGE - inventory)
+
+        # 执行购买
+        cost = target_buy * price
+        budget -= cost
+        inventory += target_buy
+        print(f"{month}.{day_str},{fmt(price)},{target_buy},{inventory},{fmt(budget)}")
+        return  # ✅ 终局阶段直接买完，不走后面策略
+
+    # =========================
+    # 1. 未来必须保障的库存（硬底线）
+    # =========================
+    remaining_demand = calc_next_n_month_demand(month, 3)
+
+    # 当前至少要保证不缺货
+    safe_inventory = remaining_demand
+
+    # =========================
+    # 2. 最低必须购买量（防断供）
+    # =========================
+    min_buy = max(0, safe_inventory - inventory)
+
+    # =========================
+    # 3. 激进囤货策略（新核心）
+    # =========================
+    # 当价格合理时，尽量往150囤满
+    # =========================
+    # 三层采购策略
+    # =========================
+
+    if historical_low:
+        # 历史最低价，重仓
+        target_inventory = 150
+
+    elif sale_bonus and unknown_brand:
+        # 未知品牌 + 大促
+        target_inventory = 120
+
+    elif sale_bonus:
+        # 已知品牌 + 大促
+        target_inventory = 100
+
+    elif price <= low_price:
+        budget_factor = budget / INITIAL_BUDGET
+        safe_ratio = 0.75 + 0.25 * budget_factor
+        target_inventory = int(MAX_STORAGE * safe_ratio)
+
+    elif price <= avg_price * 1.05:
+        target_inventory = 100
+
+    elif price <= high_price:
+        target_inventory = safe_inventory
+
+    else:
+        target_inventory = safe_inventory
+
+    # =========================
+    # 4. 计算最终购买量
+    # =========================
+    target_buy = max(min_buy, target_inventory - inventory)
+
+    # 仓库限制
+    target_buy = min(target_buy, MAX_STORAGE - inventory)
+
+    # 预算限制（⚠️弱化！不再优先节省）
+    if price > 0:
+        affordable = int(budget // price)
+        # 不再强压，只在必须时限制
+        target_buy = min(target_buy, affordable)
+
+    target_buy = max(target_buy, 0)
+
+    # =========================
+    # 5. 执行购买
+    # =========================
+    cost = target_buy * price
+    budget -= cost
+    inventory += target_buy
+
+    print(f"{month}.{day_str},{fmt(price)},{target_buy},{inventory},{fmt(budget)}")
+
+    if debug_mode:
+        print(
+            f"[safe:{safe_inventory}] "
+            f"[avg:{fmt(avg_price)}] "
+            f"[low:{fmt(low_price)}] "
+            f"[sale:{sale_bonus}] "
+            f"[history_low:{historical_low}] "
+            f"[default:{unknown_brand}]"
+        )
+
+# ====================
+# 主程序
+# ====================
+print("="*40)
+print("A4复印纸采购决策系统 已启动")
+print("="*40)
+print("统计数据库已加载" if DATA_LOADED else "未加载，使用默认参考价")
+print()
+
+reset_system()
+
+while True:
+    try:
+        user_input = input("\n请输入：month.day,price,brand\n例如：6.20,82,齐心 白云海\n").strip()
+        if not user_input:
+            continue
+
+        cmd = user_input.lower()
+        if cmd in ("exit", "quit", "q"):
+            # 输出最终4.30库存
+            final_inventory = inventory
+
+            # ✅ 只有没扣过4月才扣20
+            if not april_deducted:
+                final_inventory -= MONTHLY_USAGE[4]
+
+            print(f"4.30,{final_inventory},{fmt(budget)}")
+
+            break
+
+        if cmd == "reset":
+            print()
+            reset_system()
+            continue
+
+        if cmd == "debug on":
+            debug_mode = True
+            print("调试模式已开启")
+            continue
+
+        if cmd == "debug off":
+            debug_mode = False
+            print("调试模式已关闭")
+            continue
+
+        parts = user_input.split(",", 2)
+        if len(parts) < 3:
+            print("格式错误！")
+            continue
+
+        date_str = parts[0].strip()
+        price_str = parts[1].strip()
+        brand = parts[2].strip()
+        month, day_str = map(int, date_str.split("."))
+        price = float(price_str)
+
+        decide(month, str(day_str), price, brand)
+
+    except Exception as e:
+        print(f"错误：{e}")
+        continue
